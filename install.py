@@ -168,6 +168,18 @@ def remove_stray_plugin_py(plugin_dir: Path) -> None:
 
 
 def deploy_plugin(src_root: Path, dest: Path) -> None:
+    # Build the inlined single-file plugin if scripts/build-plugin.mjs is available
+    build_script = src_root / "scripts" / "build-plugin.mjs"
+    if build_script.exists():
+        try:
+            res = _run(["node", str(build_script)], cwd=str(src_root), capture_output=True, text=True)
+            if res.returncode == 0:
+                print("  ✓ Built fresh desktop/dist/plugin.js via scripts/build-plugin.mjs")
+            else:
+                print(f"  ℹ build-plugin.mjs warning: {res.stderr.strip() or res.stdout.strip()}")
+        except Exception as e:
+            print(f"  ℹ Could not run build-plugin.mjs ({e}); using existing dist or source")
+
     dest.mkdir(parents=True, exist_ok=True)
     for item in ["desktop", "backend", "server.py"]:
         src = src_root / item
@@ -176,9 +188,25 @@ def deploy_plugin(src_root: Path, dest: Path) -> None:
             shutil.copytree(src, dst, dirs_exist_ok=True)
         elif src.is_file():
             shutil.copy2(src, dst)
-    plugin_js = src_root / "desktop" / "plugin.js"
+
+    # The desktop runtime loader evaluates plugins from a Blob URL and allows
+    # ONLY @hermes/plugin-sdk and react* imports — a relative ./lib/… import
+    # cannot resolve, so the plugin fails to load and its titlebar controls
+    # (Personas / Studio) disappear. Ship the INLINED build.
+    built = src_root / "desktop" / "dist" / "plugin.js"
+    if built.is_file():
+        plugin_js = built
+    else:
+        plugin_js = src_root / "desktop" / "plugin.js"
+        if "from './lib/" in plugin_js.read_text(encoding="utf-8"):
+            raise RuntimeError(
+                "desktop/plugin.js imports ./lib/ and desktop/dist/plugin.js is missing. "
+                "Run `node scripts/build-plugin.mjs` — the desktop loader will refuse a "
+                "relative import and the Studio UI will silently fail to load."
+            )
     shutil.copy2(plugin_js, dest / "plugin.js")
     remove_stray_plugin_py(dest)
+    # Never copy a misnamed plugin.py even if one exists in src.
     leftover = dest / "plugin.py"
     if leftover.exists():
         leftover.unlink()
@@ -356,6 +384,24 @@ def install(
     else:
         say("info", "No reboot persistence requested. Pass --systemd on Linux to install a user unit.")
 
+
+    # Verify the companion service came up (ported from origin/main).
+    import time
+    import urllib.request
+    running = False
+    for _ in range(15):
+        try:
+            url = f"http://127.0.0.1:{COMPANION_PORT}/api/studio/status"
+            with urllib.request.urlopen(url, timeout=1) as resp:
+                if resp.status == 200:
+                    running = True
+                    break
+        except Exception:
+            time.sleep(0.2)
+    if running:
+        print(f"  OK  Companion verified healthy on http://127.0.0.1:{COMPANION_PORT}")
+    else:
+        print(f"  Note: Companion did not answer yet on http://127.0.0.1:{COMPANION_PORT}")
     print("\n" + "=" * 60)
     print("  Installation complete.")
     print("  1. Launch or reload Hermes Desktop.")

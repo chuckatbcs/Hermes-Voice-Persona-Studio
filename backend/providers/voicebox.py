@@ -85,12 +85,15 @@ class VoiceboxProvider(BaseTTSProvider):
                     engine = prof_data.get("default_engine") or prof_data.get("preset_engine")
             except Exception:
                 pass
+        if not engine:
+            engine = "luxtts"
 
         payload: Dict[str, Any] = {
             "profile_id": voice_id,
             "text": text,
             "language": kwargs.get("language", "en"),
         }
+
         model_size = kwargs.get("model_size")
         if engine == "qwen_fast":
             engine = "qwen"
@@ -158,7 +161,7 @@ class VoiceboxProvider(BaseTTSProvider):
         **kwargs: Any,
     ) -> VoiceInfo:
         # 1. Create profile
-        engine = kwargs.get("engine", "qwen")
+        engine = kwargs.get("engine") or "luxtts"
         if engine == "qwen_fast":
             engine = "qwen"
         p_data = {
@@ -194,6 +197,7 @@ class VoiceboxProvider(BaseTTSProvider):
             description=description,
             default_engine=p_data["default_engine"],
         )
+
 
     def update_default_engine(self, voice_id: str, engine: str) -> bool:
         """Persist synthesis engine on the Voicebox profile (PUT /profiles/{id}).
