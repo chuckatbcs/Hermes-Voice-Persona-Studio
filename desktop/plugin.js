@@ -772,7 +772,7 @@ async function resetSessionOverlay(profile, options) {
     });
     if (!res.ok) return false;
     const refresh = await refreshLiveSessionPersonality('none');
-    if (!refresh.ok && options && options.notifyOnRefreshFailure) {
+    if (!refresh.ok && options && options.notifyOnRefreshFailure && refresh.skipped !== 'no-session') {
       notifyHost(
         'warning',
         'Live session not refreshed',
@@ -875,7 +875,7 @@ async function applySpeakingBundleToProfile({
       const refresh = await refreshLiveSessionPersonality(personaKey);
       liveRefreshed = !!refresh.ok;
       refreshNote = refresh.skipped || refresh.error || '';
-      if (!refresh.ok) {
+      if (!refresh.ok && refresh.skipped !== 'no-session') {
         notifyHost(
           'warning',
           'Live session not refreshed',
@@ -892,11 +892,13 @@ async function applySpeakingBundleToProfile({
   }
 
   const ttsLabel = providerLabel(boundProvider);
-  if (applied && liveRefreshed) {
+  if (applied && (liveRefreshed || refreshNote === 'no-session')) {
     notifyHost(
       'success',
       `${bundle.avatar || '🎭'} ${bundle.name} · ${ttsLabel}`,
-      `Live session refreshed — next reply in this chat uses ${bundle.name} + ${ttsLabel}. New Chat returns to stock.`
+      refreshNote === 'no-session'
+        ? `Applied ${bundle.name} + ${ttsLabel} to "${profile}". Next chat message will use this persona.`
+        : `Live session refreshed — next reply in this chat uses ${bundle.name} + ${ttsLabel}. New Chat returns to stock.`
     );
   } else if (applied) {
     notifyHost(
@@ -970,11 +972,493 @@ function playAudioBase64(b64, mime = 'audio/wav') {
   }
 }
 
+// ── Group Chat Voice & Speech Sanitizer ──────────────────────────────────
+const SPEECH_EMOJI_RE = /(?:[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]|[\u{FE0F}\u{200D}]|[\u{E0020}-\u{E007F}])+/gu;
+const SPEECH_FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
+const SPEECH_INLINE_CODE_RE = /`([^`]+)`/g;
+const SPEECH_MARKDOWN_LINK_RE = /\[([^\]]+)\]\(([^)]+)\)/g;
+const SPEECH_PARAGRAPH_BREAK_RE = /[ \t]*\n{2,}[ \t]*/g;
+const SPEECH_PUNCTUATED_PARAGRAPH_BREAK_RE = /([.!?])([*_~`>"'’”)}\]]*)[ \t]*\n{2,}[ \t]*/g;
+const SPEECH_SOFT_BREAK_RE = /[ \t]*\n[ \t]*/g;
+const SPEECH_MEDIA_PATH_RE = /[ \t]*MEDIA:\S+?(?=[.,;:!?)\]]*(?:\s|$))/g;
+const SPEECH_LINE_FINAL_COLON_RE = /:\s*$/gm;
+const SPEECH_THINKING_PREFIX_RE = /^\s*(?:\([^)\n]{1,48}\)\s*)?(?:processing|thinking|reasoning|analyzing|pondering|contemplating|musing|cogitating|ruminating|deliberating|mulling|reflecting|computing|synthesizing|formulating|brainstorming)\.\.\.\s*/i;
+const SPEECH_URL_RE = /\bhttps?:\/\/\S+/gi;
+
+function sanitizeTextForSpeech(text) {
+  if (!text) return '';
+  let str = String(text);
+  str = str.replace(SPEECH_FENCED_CODE_RE, '');
+  // Remove markdown tables (lines starting with | or separator rows)
+  str = str.split('\n').filter(line => !line.trim().startsWith('|') && !line.includes('|-')).join('\n');
+  str = str.replace(SPEECH_THINKING_PREFIX_RE, ' ');
+  str = str.replace(SPEECH_LINE_FINAL_COLON_RE, '.');
+  str = str.replace(/\r\n?/g, '\n')
+           .replace(SPEECH_PUNCTUATED_PARAGRAPH_BREAK_RE, '$1$2 ')
+           .replace(SPEECH_PARAGRAPH_BREAK_RE, '. ')
+           .replace(SPEECH_SOFT_BREAK_RE, ' ');
+  str = str.replace(SPEECH_MARKDOWN_LINK_RE, '$1');
+  str = str.replace(SPEECH_INLINE_CODE_RE, '$1');
+  str = str.replace(SPEECH_URL_RE, '');
+  str = str.replace(SPEECH_MEDIA_PATH_RE, '');
+  str = str.replace(SPEECH_EMOJI_RE, ' ');
+  str = str.replace(/^#{1,6}\s+/gm, '')
+           .replace(/[*_~>#]/g, '')
+           .replace(/^\s*[-+*]\s+/gm, '')
+           .replace(/:\s*$/, '.')
+           .replace(/\s+/g, ' ')
+           .trim();
+  return str;
+}
+
+function resolveProfileForSpeaker(speakerName, profiles) {
+  if (!speakerName || !profiles || !profiles.length) return null;
+  const raw = String(speakerName).trim().replace(/^@/, '');
+  const clean = raw.toLowerCase().replace(/[-_]/g, ' ');
+  const cleanSlug = slugifyName(raw);
+
+  // 1. Direct exact id or title match
+  for (const p of profiles) {
+    if (p.id && (p.id.toLowerCase() === clean || slugifyName(p.id) === cleanSlug)) return p;
+    if (p.title && (p.title.toLowerCase() === clean || slugifyName(p.title) === cleanSlug)) return p;
+  }
+
+  // 2. Token / substring containment
+  for (const p of profiles) {
+    const pTitle = (p.title || '').toLowerCase();
+    const pId = (p.id || '').toLowerCase();
+    if (pId && (clean.includes(pId) || pId.includes(clean))) return p;
+    if (pTitle && (clean.includes(pTitle) || pTitle.includes(clean))) return p;
+  }
+
+  // 3. Name match score
+  let bestScore = 0;
+  let bestProfile = null;
+  for (const p of profiles) {
+    const sId = nameMatchScore(raw, p.id || '');
+    const sTitle = nameMatchScore(raw, p.title || '');
+    const score = Math.max(sId, sTitle);
+    if (score > bestScore) {
+      bestScore = score;
+      bestProfile = p;
+    }
+  }
+  if (bestScore > 50) return bestProfile;
+
+  // 4. Fallback to default or first
+  const def = profiles.find(p => p.id === 'default');
+  return def || profiles[0];
+}
+
+const SVG_SPEAKER_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>';
+const SVG_STOP_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>';
+const SVG_LOADING_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="animate-spin"><circle cx="12" cy="12" r="9" stroke-dasharray="32" stroke-dashoffset="12"></circle></svg>';
+
+class GroupSpeechQueue {
+  constructor() {
+    this.queue = [];
+    this.isPlaying = false;
+    this.currentTask = null;
+    this.activeAudio = null;
+  }
+
+  isSpeakingTask(taskRef) {
+    return this.isPlaying && this.currentTask && this.currentTask.id === taskRef;
+  }
+
+  enqueue(task) {
+    this.queue.push(task);
+    this.process();
+  }
+
+  stopAll() {
+    this.queue = [];
+    if (this.activeAudio) {
+      try {
+        this.activeAudio.pause();
+        this.activeAudio.src = '';
+      } catch (_) {}
+      this.activeAudio = null;
+    }
+    if (this.currentTask && this.currentTask.onEnd) {
+      try { this.currentTask.onEnd(); } catch (_) {}
+    }
+    this.currentTask = null;
+    this.isPlaying = false;
+  }
+
+  async process() {
+    if (this.isPlaying) return;
+    if (this.queue.length === 0) return;
+
+    this.isPlaying = true;
+    const task = this.queue.shift();
+    this.currentTask = task;
+
+    if (task.onStart) {
+      try { task.onStart(); } catch (_) {}
+    }
+
+    try {
+      const resp = await fetch(`${API_BASE}/speak-profile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile_id: task.profileId, text: task.text })
+      });
+      if (!resp.ok) {
+        throw new Error(`Synthesis HTTP error: ${resp.status}`);
+      }
+      const data = await resp.json();
+      if (!data.ok || !data.audio_base64) {
+        throw new Error(data.error || 'Empty audio returned');
+      }
+
+      await new Promise((resolve) => {
+        try {
+          const byteChars = atob(data.audio_base64);
+          const byteNumbers = new Uint8Array(byteChars.length);
+          for (let i = 0; i < byteChars.length; i++) {
+            byteNumbers[i] = byteChars.charCodeAt(i);
+          }
+          const blob = new Blob([byteNumbers], { type: data.format || 'audio/wav' });
+          const blobUrl = URL.createObjectURL(blob);
+          const audio = new Audio(blobUrl);
+          this.activeAudio = audio;
+
+          const finish = () => {
+            URL.revokeObjectURL(blobUrl);
+            if (this.activeAudio === audio) this.activeAudio = null;
+            resolve();
+          };
+
+          audio.onended = finish;
+          audio.onerror = (e) => {
+            console.error('[PersonaStudio] Group audio playback error:', e);
+            finish();
+          };
+
+          const p = audio.play();
+          if (p !== undefined) {
+            p.catch((err) => {
+              console.warn('[PersonaStudio] Audio play interrupted/blocked:', err);
+              finish();
+            });
+          }
+        } catch (err) {
+          console.error('[PersonaStudio] Failed to play audio:', err);
+          resolve();
+        }
+      });
+    } catch (err) {
+      console.warn('[PersonaStudio] Group speech error:', err);
+      if (task.onError) {
+        try { task.onError(err); } catch (_) {}
+      }
+    } finally {
+      if (task.onEnd) {
+        try { task.onEnd(); } catch (_) {}
+      }
+      this.currentTask = null;
+      this.isPlaying = false;
+      this.process();
+    }
+  }
+}
+
+const groupSpeechQueue = new GroupSpeechQueue();
+
+function useGroupChatVoiceEnhancer({ autoReadGroup, botProfiles }) {
+  const autoReadRef = useRef(autoReadGroup);
+  autoReadRef.current = autoReadGroup;
+
+  const botProfilesRef = useRef(botProfiles);
+  botProfilesRef.current = botProfiles;
+
+  const lastRoomRef = useRef('');
+  const prevAutoReadRef = useRef(autoReadGroup);
+
+  const isUserRow = (entryRow) => {
+    if (!entryRow) return false;
+    if (entryRow.classList.contains('rounded-md') && (
+      entryRow.className.includes('chrome-action-hover') ||
+      entryRow.querySelector('span.text-\\[0\\.7rem\\]')?.textContent?.trim().toLowerCase() === 'you'
+    )) {
+      return true;
+    }
+    const replyBtn = entryRow.querySelector('button[aria-label^="Reply to "]');
+    if (replyBtn) return false;
+    const nameBtn = entryRow.querySelector('button.text-left');
+    if (nameBtn) return false;
+    const speakerSpan = entryRow.querySelector('span.text-\\[0\\.7rem\\]');
+    if (speakerSpan && speakerSpan.textContent.trim().toLowerCase() === 'you') return true;
+    return false;
+  };
+
+  const getSpeakerFromRow = (entryRow) => {
+    if (!entryRow) return '';
+    const replyBtn = entryRow.querySelector('button[aria-label^="Reply to "]');
+    if (replyBtn) {
+      const aria = replyBtn.getAttribute('aria-label') || '';
+      const name = aria.replace(/^Reply to\s+/i, '').trim();
+      if (name) return name;
+    }
+    const nameBtn = entryRow.querySelector('button.text-left');
+    if (nameBtn) {
+      const name = (nameBtn.textContent || '').trim();
+      if (name && name.toLowerCase() !== 'you') return name;
+    }
+    return '';
+  };
+
+  const enqueueBotSpeech = (contentEl, entryRow, speaker) => {
+    const rawText = contentEl.innerText || contentEl.textContent || '';
+    const text = sanitizeTextForSpeech(rawText);
+    if (!text) return;
+
+    const profile = resolveProfileForSpeaker(speaker, botProfilesRef.current);
+    const profileId = profile ? profile.id : 'default';
+    const btn = entryRow.querySelector('.personastudio-group-speak');
+
+    groupSpeechQueue.enqueue({
+      id: contentEl,
+      speaker,
+      profileId,
+      text,
+      buttonEl: btn,
+      onStart: () => {
+        if (btn) {
+          btn.innerHTML = SVG_STOP_ICON;
+          btn.classList.add('text-primary');
+          btn.setAttribute('title', 'Stop reading');
+        }
+      },
+      onEnd: () => {
+        if (btn) {
+          btn.innerHTML = SVG_SPEAKER_ICON;
+          btn.classList.remove('text-primary');
+          btn.setAttribute('title', `Read aloud with ${speaker}`);
+        }
+      },
+      onError: () => {
+        if (btn) {
+          btn.innerHTML = SVG_SPEAKER_ICON;
+          btn.classList.remove('text-primary');
+          btn.setAttribute('title', `Read aloud with ${speaker}`);
+        }
+      }
+    });
+  };
+
+  useEffect(() => {
+    const justToggledOn = autoReadGroup && !prevAutoReadRef.current;
+    prevAutoReadRef.current = autoReadGroup;
+
+    if (!autoReadGroup) {
+      groupSpeechQueue.stopAll();
+      return;
+    }
+
+    if (justToggledOn) {
+      // When turning auto-read ON, only speak the LAST set of bot messages (latest turn)
+      const allRows = Array.from(document.querySelectorAll('div.grid.grid-cols-\\[minmax\\(0\\,1fr\\)\\] > div.group, div.group.flex.items-start.gap-2'));
+      let lastUserIdx = -1;
+      for (let i = allRows.length - 1; i >= 0; i--) {
+        if (isUserRow(allRows[i])) {
+          lastUserIdx = i;
+          break;
+        }
+      }
+
+      // Mark all historical rows up to lastUserIdx as already spoken so old chat is NEVER read
+      for (let i = 0; i <= lastUserIdx; i++) {
+        const cEl = allRows[i].querySelector('div[data-slot="group-chat-message-content"]');
+        if (cEl) {
+          cEl.dataset.personastudioSeen = '1';
+          cEl.dataset.personastudioSpoken = '1';
+        }
+      }
+
+      // Read only the bot replies that came after the last user message
+      const latestBotRows = lastUserIdx >= 0 ? allRows.slice(lastUserIdx + 1) : allRows.slice(-1);
+      latestBotRows.forEach(row => {
+        const cEl = row.querySelector('div[data-slot="group-chat-message-content"]');
+        if (!cEl || cEl.dataset.personastudioSpoken) return;
+        const speaker = getSpeakerFromRow(row);
+        if (!speaker || speaker.toLowerCase() === 'you') return;
+
+        cEl.dataset.personastudioSeen = '1';
+        cEl.dataset.personastudioSpoken = '1';
+        enqueueBotSpeech(cEl, row, speaker);
+      });
+    }
+  }, [autoReadGroup]);
+
+  useEffect(() => {
+    let scanTimeout = null;
+
+    const processGroupChat = () => {
+      // Check current room
+      const roomHeaderEl = document.querySelector('div.min-w-0.flex-1.truncate.text-sm.font-semibold');
+      const currentRoom = roomHeaderEl ? (roomHeaderEl.textContent || '').trim() : '';
+
+      // If switched into a new room, mark existing messages as historical (spoken)
+      if (currentRoom && currentRoom !== lastRoomRef.current) {
+        lastRoomRef.current = currentRoom;
+        const existingMessages = document.querySelectorAll('div[data-slot="group-chat-message-content"]');
+        existingMessages.forEach((el) => {
+          el.dataset.personastudioSeen = '1';
+          el.dataset.personastudioSpoken = '1';
+        });
+      }
+
+      const allRows = Array.from(document.querySelectorAll('div.grid.grid-cols-\\[minmax\\(0\\,1fr\\)\\] > div.group, div.group.flex.items-start.gap-2'));
+      if (allRows.length === 0) return;
+
+      // Find last user row index
+      let lastUserIdx = -1;
+      for (let i = allRows.length - 1; i >= 0; i--) {
+        if (isUserRow(allRows[i])) {
+          lastUserIdx = i;
+          break;
+        }
+      }
+
+      // Process each row: inject buttons and handle auto-read for latest turn
+      allRows.forEach((entryRow, idx) => {
+        const contentEl = entryRow.querySelector('div[data-slot="group-chat-message-content"]');
+        if (!contentEl) return;
+
+        const isUser = isUserRow(entryRow);
+        if (isUser) {
+          contentEl.dataset.personastudioSpoken = '1';
+          return;
+        }
+
+        const speaker = getSpeakerFromRow(entryRow);
+        if (!speaker || speaker.toLowerCase() === 'you') return;
+
+        // 1. Inject manual Read Aloud button if missing
+        const actionBar = entryRow.querySelector('div.ml-auto');
+        if (actionBar && !actionBar.querySelector('.personastudio-group-speak')) {
+          const btn = document.createElement('button');
+          btn.className = 'personastudio-group-speak inline-flex items-center justify-center rounded text-xs transition-colors hover:bg-muted text-muted-foreground hover:text-foreground h-6 w-6 p-0 shrink-0';
+          btn.setAttribute('type', 'button');
+          btn.setAttribute('title', `Read aloud with ${speaker}`);
+          btn.setAttribute('aria-label', `Read aloud with ${speaker}`);
+          btn.innerHTML = SVG_SPEAKER_ICON;
+
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+
+            if (groupSpeechQueue.isSpeakingTask(contentEl)) {
+              groupSpeechQueue.stopAll();
+              return;
+            }
+
+            const rawText = contentEl.innerText || contentEl.textContent || '';
+            const text = sanitizeTextForSpeech(rawText);
+            if (!text) return;
+
+            const profile = resolveProfileForSpeaker(speaker, botProfilesRef.current);
+            const profileId = profile ? profile.id : 'default';
+
+            btn.innerHTML = SVG_LOADING_ICON;
+            btn.classList.add('text-primary');
+
+            groupSpeechQueue.enqueue({
+              id: contentEl,
+              speaker,
+              profileId,
+              text,
+              buttonEl: btn,
+              onStart: () => {
+                btn.innerHTML = SVG_STOP_ICON;
+                btn.classList.add('text-primary');
+                btn.setAttribute('title', 'Stop reading');
+              },
+              onEnd: () => {
+                btn.innerHTML = SVG_SPEAKER_ICON;
+                btn.classList.remove('text-primary');
+                btn.setAttribute('title', `Read aloud with ${speaker}`);
+              },
+              onError: () => {
+                btn.innerHTML = SVG_SPEAKER_ICON;
+                btn.classList.remove('text-primary');
+                btn.setAttribute('title', `Read aloud with ${speaker}`);
+              }
+            });
+          };
+
+          actionBar.appendChild(btn);
+        }
+
+        // 2. Auto-read logic: only allow rows that are part of the latest turn (after lastUserIdx)
+        if (lastUserIdx >= 0 && idx <= lastUserIdx) {
+          // Historical turn before latest user message: never auto-speak
+          contentEl.dataset.personastudioSpoken = '1';
+          return;
+        }
+
+        if (autoReadRef.current && !contentEl.dataset.personastudioSpoken) {
+          contentEl.dataset.personastudioSpoken = '1';
+          contentEl.dataset.personastudioSeen = '1';
+
+          // Delay slightly (350ms) to ensure turn rendering has completed
+          setTimeout(() => {
+            enqueueBotSpeech(contentEl, entryRow, speaker);
+          }, 350);
+        }
+      });
+    };
+
+    const debouncedScan = () => {
+      if (scanTimeout) clearTimeout(scanTimeout);
+      scanTimeout = setTimeout(processGroupChat, 60);
+    };
+
+    debouncedScan();
+
+    const observer = new MutationObserver(() => {
+      debouncedScan();
+    });
+
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true
+    });
+
+    return () => {
+      if (scanTimeout) clearTimeout(scanTimeout);
+      observer.disconnect();
+    };
+  }, []);
+}
+
 // ── Root Plugin Host Wrapper ──────────────────────────────────────────────
 function PersonaStudioRoot() {
   const [studioOpen, setStudioOpen] = useState(false);
   const [personas, setPersonas] = useState([]);
   const [voices, setVoices] = useState([]);
+  const [botProfiles, setBotProfiles] = useState([]);
+
+  const [autoReadGroup, setAutoReadGroup] = useState(() => {
+    try {
+      return localStorage.getItem('hermes_personastudio_group_auto_read') === 'true';
+    } catch (_) {
+      return false;
+    }
+  });
+
+  const toggleAutoReadGroup = useCallback(() => {
+    setAutoReadGroup(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('hermes_personastudio_group_auto_read', String(next));
+      } catch (_) {}
+      return next;
+    });
+  }, []);
 
   const refreshPersonas = useCallback(async () => {
     try {
@@ -1002,37 +1486,70 @@ function PersonaStudioRoot() {
     } catch (_) {}
   }, []);
 
+  const refreshBotProfiles = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/profiles`);
+      if (res.ok) {
+        const list = await res.json();
+        setBotProfiles(list || []);
+      }
+    } catch (_) {}
+  }, []);
+
   useEffect(() => {
     refreshPersonas();
     refreshVoices();
+    refreshBotProfiles();
     const interval = setInterval(() => {
       refreshPersonas();
       refreshVoices();
+      refreshBotProfiles();
     }, 60000);
     const onFocus = () => {
       refreshPersonas();
       refreshVoices();
+      refreshBotProfiles();
     };
     window.addEventListener('focus', onFocus);
     return () => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
     };
-  }, [refreshPersonas, refreshVoices]);
+  }, [refreshPersonas, refreshVoices, refreshBotProfiles]);
+
+  useGroupChatVoiceEnhancer({ autoReadGroup, botProfiles });
 
   const overlayRef = useRef(emptyOverlayState({ profileId: focusedProfile() }));
   const titlebarApiRef = useRef({ setActiveId: () => {} });
 
   return jsxs(React.Fragment, {
     children: [
-      jsx(TitlebarPersonaPicker, { openStudio: () => setStudioOpen(true), personas, voices, refreshPersonas, refreshVoices, overlayRef, titlebarApiRef }),
-      jsx(StudioModal, { open: studioOpen, onOpenChange: setStudioOpen, refreshPersonas, overlayRef, titlebarApiRef })
+      jsx(TitlebarPersonaPicker, {
+        openStudio: () => setStudioOpen(true),
+        personas,
+        voices,
+        refreshPersonas,
+        refreshVoices,
+        overlayRef,
+        titlebarApiRef,
+        autoReadGroup,
+        toggleAutoReadGroup
+      }),
+      jsx(StudioModal, {
+        open: studioOpen,
+        onOpenChange: setStudioOpen,
+        refreshPersonas,
+        overlayRef,
+        titlebarApiRef,
+        autoReadGroup,
+        toggleAutoReadGroup
+      })
     ]
   });
 }
 
 // ── Titlebar Persona Picker Component ─────────────────────────────────────
-function TitlebarPersonaPicker({ openStudio, personas, voices, refreshPersonas, refreshVoices, overlayRef, titlebarApiRef }) {
+function TitlebarPersonaPicker({ openStudio, personas, voices, refreshPersonas, refreshVoices, overlayRef, titlebarApiRef, autoReadGroup, toggleAutoReadGroup }) {
   const [activeId, setActiveId] = useState('default');
   const [profileId, setProfileId] = useState(() => focusedProfile());
   const personasRef = useRef(personas);
@@ -1056,7 +1573,7 @@ function TitlebarPersonaPicker({ openStudio, personas, voices, refreshPersonas, 
       overlay.active = false;
       setActiveId('default');
       window.__ACTIVE_PERSONA_STUDIO__ = null;
-      await resetSessionOverlay(profile, { notifyOnRefreshFailure: true });
+      await resetSessionOverlay(profile, { notifyOnRefreshFailure: false });
     }
   }, []);
 
@@ -1233,17 +1750,35 @@ function TitlebarPersonaPicker({ openStudio, personas, voices, refreshPersonas, 
         onClick: openStudio,
         title: 'Open Persona & Voice Studio',
         children: '🎙️ Studio'
+      }),
+      jsx(Button, {
+        size: 'sm',
+        variant: autoReadGroup ? 'default' : 'ghost',
+        className: `h-7 px-2 text-xs flex items-center gap-1 transition-colors ${
+          autoReadGroup
+            ? 'bg-primary/20 text-primary border border-primary/40 hover:bg-primary/30 font-semibold'
+            : 'text-muted-foreground hover:text-foreground'
+        }`,
+        onClick: toggleAutoReadGroup,
+        title: autoReadGroup
+          ? 'Group Chat Voice: Auto-read ON (Click to disable)'
+          : 'Group Chat Voice: Auto-read OFF (Click to enable)',
+        children: [
+          jsx('span', { className: 'text-[11px]', children: autoReadGroup ? '🔊' : '🔈' }),
+          jsx('span', { className: 'text-[11px]', children: autoReadGroup ? 'Group: ON' : 'Group Voice' })
+        ]
       })
     ]
   });
 }
 
 // ── Voice & Persona Studio Dialog Modal ───────────────────────────────────
-function StudioModal({ open, onOpenChange, refreshPersonas, overlayRef, titlebarApiRef }) {
+function StudioModal({ open, onOpenChange, refreshPersonas, overlayRef, titlebarApiRef, autoReadGroup, toggleAutoReadGroup }) {
+  const [activeTab, setActiveTab] = useState('apply'); // 'apply' | 'builder'
   const [provider, setProvider] = useState('fish_audio');
   const [voices, setVoices] = useState([]);
   const [models, setModels] = useState([]);
-  const [selectedModel, setSelectedModel] = useState('chatterbox_turbo');
+  const [selectedModel, setSelectedModel] = useState('luxtts');
   const [selectedVoice, setSelectedVoice] = useState('');
   const [name, setName] = useState('');
   const [avatar, setAvatar] = useState('🤖');
@@ -1720,504 +2255,658 @@ function StudioModal({ open, onOpenChange, refreshPersonas, overlayRef, titlebar
         jsxs(DialogHeader, {
           children: [
             jsx(DialogTitle, { className: 'text-lg font-bold flex items-center gap-2', children: '🎙️ Hermes Voice & Persona Studio' }),
-            jsx('p', { className: 'text-xs text-muted-foreground', children: 'Apply a speaking persona to the focused Hermes profile. Fish vs Voicebox and Character strength are labeled below.' })
+            jsx('p', { className: 'text-xs text-muted-foreground', children: 'Speaking personas, voice cloning, and live session apply for Hermes Desktop.' })
           ]
         }),
 
         jsxs('div', {
-          className: 'space-y-3 my-4 max-h-[70vh] overflow-y-auto pr-2',
+          className: 'flex border-b border-border/80 my-2 gap-1 bg-muted/20 p-1 rounded-lg',
           children: [
-            jsxs('div', {
-              className: 'p-3 border border-primary/40 rounded-lg space-y-2 bg-primary/5',
+            jsx('button', {
+              type: 'button',
+              onClick: () => setActiveTab('apply'),
+              className: `flex-1 py-1.5 px-3 text-xs font-semibold rounded transition-colors flex items-center justify-center gap-1.5 ${
+                activeTab === 'apply'
+                  ? 'bg-background text-primary shadow-sm border border-border/50'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-muted/30'
+              }`,
               children: [
-                jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Target profile' }),
-                jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Apply writes to this focused Hermes profile’s current chat only. Switching bots changes the target.' }),
-                jsxs('div', {
-                  className: 'flex items-baseline justify-between gap-2',
-                  children: [
-                    jsx('label', { className: 'text-xs font-medium', children: 'Focused Hermes profile' }),
-                    jsx('span', { className: 'text-sm font-semibold text-foreground', children: targetProfile || 'default' })
-                  ]
-                })
+                jsx('span', { children: '🎯' }),
+                jsx('span', { children: 'Apply & Persona Selection' })
               ]
             }),
-
-            jsxs('div', {
-              className: 'p-3 border border-border/70 rounded-lg space-y-3 bg-muted/10',
+            jsx('button', {
+              type: 'button',
+              onClick: () => setActiveTab('builder'),
+              className: `flex-1 py-1.5 px-3 text-xs font-semibold rounded transition-colors flex items-center justify-center gap-1.5 ${
+                activeTab === 'builder'
+                  ? 'bg-background text-primary shadow-sm border border-border/50'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-muted/30'
+              }`,
               children: [
-                jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Choose persona' }),
-                jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Pick a pack to hydrate. Labels show Fish (cloud clone) vs Voicebox (local GPU). Apply uses the provider you select here.' }),
-                jsxs('div', {
-                  className: 'space-y-1',
-                  children: [
-                    jsx('label', { className: 'text-xs font-medium', children: 'Persona pack' }),
-                    jsx('select', {
-                      value: editingPackId || '__new__',
-                      onChange: (e) => {
-                        const id = e.target.value;
-                        if (!id || id === '__new__') applyPackToForm(null);
-                        else applyPackToForm(studioPacks.find((p) => p.id === id) || null);
-                      },
-                      className: 'w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
-                      children: [
-                        jsx('option', { value: '__new__', children: '✨ New persona pack' }),
-                        ...(studioPacks || []).map((p) =>
-                          jsx('option', {
-                            key: p.id,
-                            value: p.id,
-                            children: `${p.avatar || '🎭'} ${p.name} · ${providerLabel(p.provider)} · ${characterStrengthPercent(p.character_strength)}%`
-                          })
-                        )
-                      ]
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'grid grid-cols-4 gap-2',
-                  children: [
-                    jsxs('div', {
-                      className: 'col-span-1',
-                      children: [
-                        jsx('label', { className: 'text-xs font-medium', children: 'Avatar' }),
-                        jsx(Input, {
-                          value: avatar,
-                          onChange: (e) => setAvatar(e.target.value),
-                          className: 'text-xs h-8 text-center'
-                        })
-                      ]
-                    }),
-                    jsxs('div', {
-                      className: 'col-span-3',
-                      children: [
-                        jsx('label', { className: 'text-xs font-medium', children: 'Persona name' }),
-                        jsx(Input, {
-                          value: name,
-                          onChange: (e) => setName(e.target.value),
-                          placeholder: editingPackId ? 'Uses selected pack name if left blank' : 'e.g. Jarvis Butler, Storyteller',
-                          className: 'text-xs h-8'
-                        })
-                      ]
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'space-y-1',
-                  children: [
-                    jsx('label', { className: 'text-xs font-medium', children: 'Voice provider' }),
-                    jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Fish Audio is the cloud clone. Voicebox is the local GPU clone. Apply pins the selected provider (Fish uses --fish-voice).' }),
-                    jsxs('div', {
-                      className: 'flex gap-2 p-1 bg-muted/30 rounded border border-border/40',
-                      children: [
-                        jsx(Button, {
-                          size: 'sm',
-                          variant: provider === 'fish_audio' ? 'default' : 'ghost',
-                          className: 'flex-1 text-xs h-8',
-                          onClick: () => setProvider('fish_audio'),
-                          children: 'Fish Audio (cloud)'
-                        }),
-                        jsx(Button, {
-                          size: 'sm',
-                          variant: provider === 'voicebox' ? 'default' : 'ghost',
-                          className: 'flex-1 text-xs h-8',
-                          onClick: () => setProvider('voicebox'),
-                          children: 'Voicebox (local GPU)'
-                        })
-                      ]
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'space-y-1',
-                  children: [
-                    jsxs('label', { className: 'text-xs font-medium flex items-center justify-between', children: [
-                      jsx('span', { children: `Voice / clone (${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'})` }),
-                      jsx('span', { className: 'text-[10px] text-muted-foreground font-normal', children: `${voices.filter(v => v.voice_type === 'cloned').length} clones` })
-                    ] }),
-                    jsxs('div', {
-                      className: 'flex gap-2 items-center',
-                      children: [
-                        jsx('select', {
-                          value: selectedVoice,
-                          onChange: (e) => setSelectedVoice(e.target.value),
-                          className: 'flex-1 h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm focus:outline-none focus:ring-1 focus:ring-ring font-medium',
-                          children: voices.map(v =>
-                            jsx('option', { key: v.id, value: v.id, children: `${v.voice_type === 'cloned' ? 'Clone' : 'Preset'} · ${v.name} · ${providerLabel(v.provider)}` })
-                          )
-                        }),
-                        jsx(Button, {
-                          size: 'sm',
-                          variant: 'outline',
-                          onClick: () => loadData(provider),
-                          className: 'h-9 text-xs',
-                          title: 'Refresh voice list from the selected provider',
-                          children: 'Refresh list'
-                        }),
-                        jsx(Button, {
-                          size: 'sm',
-                          variant: showManager ? 'default' : 'outline',
-                          onClick: () => setShowManager(!showManager),
-                          className: 'h-9 text-xs',
-                          title: 'Manage, delete, or re-sample voices',
-                          children: showManager ? 'Close manager' : 'Manage voices'
-                        })
-                      ]
-                    })
-                  ]
-                }),
-                showManager && jsxs('div', {
-                  className: 'p-3 border border-border/80 rounded-lg bg-muted/20 space-y-2.5',
-                  children: [
-                    jsxs('div', {
-                      className: 'flex items-center justify-between border-b border-border/40 pb-1.5',
-                      children: [
-                        jsx('span', { className: 'text-xs font-bold text-foreground', children: `Manage cloned voices on ${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'}` }),
-                        jsx(Input, {
-                          value: filterQuery,
-                          onChange: (e) => setFilterQuery(e.target.value),
-                          placeholder: 'Filter by name…',
-                          className: 'h-7 w-44 text-[11px]'
-                        })
-                      ]
-                    }),
-                    jsxs('div', {
-                      className: 'max-h-52 overflow-y-auto space-y-1.5 pr-1',
-                      children: voices.filter(v => v.voice_type === 'cloned' && (!filterQuery || v.name.toLowerCase().includes(filterQuery.toLowerCase()))).length === 0
-                        ? jsx('div', { className: 'text-center py-3 text-xs text-muted-foreground', children: 'No cloned voices match filter.' })
-                        : voices
-                            .filter(v => v.voice_type === 'cloned' && (!filterQuery || v.name.toLowerCase().includes(filterQuery.toLowerCase())))
-                            .map(v =>
-                              jsxs('div', {
-                                key: v.id,
-                                className: 'flex items-center justify-between p-2 rounded bg-background border border-border/60 text-xs shadow-sm',
-                                children: [
-                                  jsxs('div', {
-                                    className: 'flex flex-col overflow-hidden mr-2',
-                                    children: [
-                                      jsx('span', { className: 'font-semibold truncate text-foreground', children: v.name }),
-                                      jsx('span', { className: 'text-[10px] text-muted-foreground truncate font-mono', children: `ID: ${v.id.substring(0, 16)}...` })
-                                    ]
-                                  }),
-                                  jsxs('div', {
-                                    className: 'flex items-center gap-1.5 shrink-0',
-                                    children: [
-                                      jsx('label', {
-                                        className: 'cursor-pointer px-2 py-1 bg-muted hover:bg-muted/80 rounded text-[11px] font-medium border border-border/60 transition-colors',
-                                        title: 'Upload a newer reference sample for this voice',
-                                        children: [
-                                          'Re-sample',
-                                          jsx('input', {
-                                            type: 'file',
-                                            accept: 'audio/*',
-                                            className: 'hidden',
-                                            onChange: (e) => {
-                                              if (e.target.files && e.target.files[0]) {
-                                                handleResampleVoice(v.id, v.name, e.target.files[0]);
-                                              }
-                                            }
-                                          })
-                                        ]
-                                      }),
-                                      jsx(Button, {
-                                        size: 'sm',
-                                        variant: 'destructive',
-                                        className: 'h-6 px-2 text-[11px]',
-                                        onClick: () => handleDeleteVoice(v.id, v.name),
-                                        disabled: isManagingVoice,
-                                        title: 'Delete this cloned voice',
-                                        children: 'Delete'
-                                      })
-                                    ]
-                                  })
-                                ]
-                              })
-                            )
-                    })
-                  ]
-                })
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 border border-primary/30 rounded-lg space-y-2 bg-primary/5',
-              children: [
-                jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Character strength' }),
-                jsxs('label', {
-                  className: 'text-xs font-medium flex justify-between',
-                  children: [
-                    'Character strength (LLM) — 0% = profile soul only, 100% = character replaces soul for this session',
-                    `${characterStrengthLabel(characterStrength)} (${characterStrength}%)`
-                  ]
-                }),
-                jsx('input', {
-                  type: 'range',
-                  min: '0',
-                  max: '100',
-                  step: '1',
-                  value: characterStrength,
-                  onChange: (e) => setCharacterStrength(e.target.value),
-                  className: 'w-full h-1 bg-border rounded-lg appearance-none cursor-pointer mt-1',
-                  'aria-label': 'Character strength'
-                }),
-                jsx('p', {
-                  className: 'text-[10px] text-muted-foreground',
-                  children: '0% = no style overlay (soul only). Soft 1–40 / Medium 41–70 / Heavy 71–99 blend character vs SOUL. 100% = character eclipses SOUL for this session. This is not TTS Temperature.'
-                })
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 border border-primary/50 rounded-lg space-y-2 bg-primary/10',
-              children: [
-                jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Apply' }),
-                jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Primary action: overlay this persona + voice on the focused profile’s current chat. Save pack and preview are secondary.' }),
-                jsx(Button, {
-                  size: 'sm',
-                  onClick: handleApplyToChat,
-                  disabled: isApplying,
-                  className: 'w-full h-10 text-sm font-semibold bg-primary text-primary-foreground',
-                  children: isApplying ? 'Applying…' : 'Apply to this chat'
-                }),
-                jsxs('div', {
-                  className: 'flex flex-wrap gap-2',
-                  children: [
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'outline',
-                      onClick: handleAudition,
-                      disabled: isAuditioning || !selectedVoice,
-                      className: 'text-xs h-8',
-                      children: isAuditioning ? 'Generating preview…' : 'Preview voice'
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'outline',
-                      onClick: handleSavePersona,
-                      className: 'text-xs h-8',
-                      children: editingPackId ? 'Save pack' : 'Save as new pack'
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'ghost',
-                      onClick: handleResetStock,
-                      className: 'text-xs h-8 text-muted-foreground',
-                      children: 'Reset to stock Hermes'
-                    })
-                  ]
-                }),
-                selectedPack || selectedVoiceRecord
-                  ? jsx('p', {
-                    className: 'text-[10px] text-muted-foreground',
-                    children: `Will apply ${name || (selectedPack && selectedPack.name) || 'this pack'} · ${providerLabel(provider)}${selectedVoiceRecord ? ` (${selectedVoiceRecord.name})` : ''} at ${characterStrength}%`
-                  })
-                  : null
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 border border-border/70 rounded-lg space-y-1 bg-muted/10',
-              children: [
-                jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Current applied state' }),
-                jsx('p', { className: 'text-xs font-medium text-foreground', children: liveCopy.headline }),
-                jsx('p', { className: 'text-[10px] text-muted-foreground', children: liveCopy.detail }),
-                statusMessage && jsx('div', {
-                  className: 'text-xs px-2.5 py-1.5 rounded bg-muted/60 text-muted-foreground border border-border/50 mt-1',
-                  children: statusMessage
-                })
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 border border-border/50 rounded-lg space-y-2 bg-card/40',
-              children: [
-                jsx('div', { className: 'text-xs font-bold text-muted-foreground', children: 'Speaking style (optional edit)' }),
-                jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Mannerisms for replies. Saved with the pack. Character strength controls how hard this overlays SOUL.' }),
-                jsx('label', { className: 'text-xs font-medium', children: 'Speaking style / prompt' }),
-                jsx(Textarea, {
-                  value: systemPrompt,
-                  onChange: (e) => setSystemPrompt(e.target.value),
-                  placeholder: 'Define how this assistant speaks, vocabulary rules, mannerisms...',
-                  className: 'text-xs min-h-[80px]'
-                })
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 border border-border/50 rounded-lg space-y-3 bg-card/40',
-              children: [
-                jsx('div', { className: 'text-xs font-bold text-muted-foreground', children: 'Voice preview & TTS' }),
-                jsxs('div', {
-                  className: 'space-y-1',
-                  children: [
-                    jsx('label', { className: 'text-xs font-medium', children: 'Synthesis engine (saved with pack)' }),
-                    jsx('select', {
-                      value: selectedModel,
-                      onChange: (e) => setSelectedModel(e.target.value),
-                      className: 'w-full h-8 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
-                      children: models.map(m =>
-                        jsx('option', { key: m.id, value: m.id, children: `${m.name}${m.recommended ? ' ★ (Recommended)' : ''}` })
-                      )
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'grid grid-cols-2 gap-4',
-                  children: [
-                    jsxs('div', {
-                      children: [
-                        jsxs('label', { className: 'text-xs font-medium flex justify-between', children: ['Speed (TTS)', `${speed}x`] }),
-                        jsx('input', {
-                          type: 'range',
-                          min: '0.7',
-                          max: '1.5',
-                          step: '0.05',
-                          value: speed,
-                          onChange: (e) => setSpeed(e.target.value),
-                          className: 'w-full h-1 bg-border rounded-lg appearance-none cursor-pointer mt-1',
-                          'aria-label': 'TTS speed'
-                        })
-                      ]
-                    }),
-                    jsxs('div', {
-                      children: [
-                        jsxs('label', { className: 'text-xs font-medium flex justify-between', children: ['Temperature / Expressiveness (TTS only)', `${temperature}`] }),
-                        jsx('input', {
-                          type: 'range',
-                          min: '0.1',
-                          max: '1.0',
-                          step: '0.05',
-                          value: temperature,
-                          onChange: (e) => setTemperature(e.target.value),
-                          className: 'w-full h-1 bg-border rounded-lg appearance-none cursor-pointer mt-1',
-                          'aria-label': 'TTS temperature'
-                        })
-                      ]
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'space-y-1',
-                  children: [
-                    jsx('label', { className: 'text-xs font-medium', children: 'Preview text' }),
-                    jsx(Input, {
-                      value: previewText,
-                      onChange: (e) => setPreviewText(e.target.value),
-                      placeholder: 'Text to speak…',
-                      className: 'text-xs h-8'
-                    })
-                  ]
-                })
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 border border-border/50 rounded-lg bg-card/40 space-y-3',
-              children: [
-                jsxs('div', {
-                  className: 'flex items-center justify-between border-b border-border/40 pb-1.5',
-                  children: [
-                    jsx('div', { className: 'text-xs font-bold text-muted-foreground', children: `Clone a new voice — ${provider === 'fish_audio' ? 'Fish Audio (cloud)' : 'Voicebox (local GPU)'}` }),
-                    jsx('span', { className: 'text-[10px] text-muted-foreground', children: 'WAV, MP3, or M4A' })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'grid grid-cols-2 gap-2',
-                  children: [
-                    jsxs('div', {
-                      className: 'space-y-1',
-                      children: [
-                        jsx('label', { className: 'text-[11px] font-medium text-foreground', children: 'New cloned voice name' }),
-                        jsx(Input, {
-                          value: cloneName,
-                          onChange: (e) => setCloneName(e.target.value),
-                          placeholder: 'e.g. Chuck Voice',
-                          className: 'text-xs h-8'
-                        })
-                      ]
-                    }),
-                    jsxs('div', {
-                      className: 'space-y-1',
-                      children: [
-                        jsx('label', { className: 'text-[11px] font-medium text-foreground', children: 'Target engine / model' }),
-                        jsx('select', {
-                          value: selectedModel,
-                          onChange: (e) => setSelectedModel(e.target.value),
-                          className: 'w-full h-8 rounded-md border border-input bg-background px-2 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
-                          children: models.map(m =>
-                            jsx('option', { key: m.id, value: m.id, children: `${m.name}${m.recommended ? ' ★' : ''}` })
-                          )
-                        })
-                      ]
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'space-y-1',
-                  children: [
-                    jsx('label', { className: 'text-[11px] font-medium text-foreground', children: 'Reference audio sample' }),
-                    jsx('input', {
-                      type: 'file',
-                      accept: 'audio/*',
-                      onChange: (e) => setCloneFile(e.target.files[0]),
-                      className: 'w-full text-xs text-muted-foreground file:mr-2 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:font-semibold file:bg-muted file:text-foreground hover:file:opacity-90'
-                    })
-                  ]
-                }),
-                jsx(Button, {
-                  size: 'sm',
-                  variant: 'outline',
-                  onClick: handleCloneUpload,
-                  disabled: isCloning || !cloneFile || !cloneName,
-                  className: 'text-xs h-8 w-full mt-1',
-                  children: isCloning ? `Cloning on ${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'}…` : `Upload & clone to ${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'}`
-                })
-              ]
-            }),
-
-            jsxs('div', {
-              className: 'p-3 bg-muted/10 border border-border/50 rounded space-y-2',
-              children: [
-                jsx('div', { className: 'text-xs font-bold text-muted-foreground', children: 'Group-chat voice bind' }),
-                jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Assigns TTS keys for @mentions in group chats. This is not the session Apply button above.' }),
-                jsxs('div', {
-                  className: 'flex items-center justify-between',
-                  children: [
-                    jsx('label', { className: 'text-xs font-medium text-foreground', children: 'Hermes bot / profile' }),
-                    botProfiles.length > 0 && selectedBotProfile && jsx('span', {
-                      className: 'text-[11px] text-muted-foreground',
-                      children: `Current TTS: ${(botProfiles.find(b => b.id === selectedBotProfile)?.voice) || 'none'}`
-                    })
-                  ]
-                }),
-                jsxs('div', {
-                  className: 'flex gap-2 items-center',
-                  children: [
-                    jsx('select', {
-                      value: selectedBotProfile,
-                      onChange: (e) => setSelectedBotProfile(e.target.value),
-                      className: 'flex-1 h-8 rounded border border-border bg-background px-2 text-xs text-foreground',
-                      children: botProfiles.length === 0
-                        ? jsx('option', { value: '', children: 'No profiles detected' })
-                        : botProfiles.map(b =>
-                            jsx('option', {
-                              key: b.id,
-                              value: b.id,
-                              children: `${b.title} (${b.id}) [TTS: ${b.provider || 'none'}]`
-                            })
-                          )
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'outline',
-                      onClick: handleAssignVoiceToBot,
-                      disabled: isAssigning || !selectedVoice || !selectedBotProfile,
-                      className: 'text-xs h-8 px-3 shrink-0',
-                      children: isAssigning ? 'Assigning…' : 'Assign voice to bot'
-                    })
-                  ]
-                })
+                jsx('span', { children: '🛠️' }),
+                jsx('span', { children: 'Voice Builder & Creation' })
               ]
             })
           ]
+        }),
+
+        jsxs('div', {
+          className: 'space-y-3 my-2 max-h-[68vh] overflow-y-auto pr-2',
+          children: activeTab === 'apply'
+            ? [
+              // ── Tab 1: Apply & Persona Selection ──
+              jsxs('div', {
+                className: 'p-3 border border-primary/40 rounded-lg space-y-2 bg-primary/5',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Target profile' }),
+                  jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Apply writes to this focused Hermes profile’s current chat only. Switching bots changes the target.' }),
+                  jsxs('div', {
+                    className: 'flex items-baseline justify-between gap-2',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Focused Hermes profile' }),
+                      jsx('span', { className: 'text-sm font-semibold text-foreground', children: targetProfile || 'default' })
+                    ]
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-border/70 rounded-lg space-y-3 bg-muted/10',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Choose persona' }),
+                  jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Select an existing persona pack to apply. Labels show Fish (cloud) vs Voicebox (local GPU).' }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Persona pack' }),
+                      jsx('select', {
+                        value: editingPackId || '__new__',
+                        onChange: (e) => {
+                          const id = e.target.value;
+                          if (!id || id === '__new__') applyPackToForm(null);
+                          else applyPackToForm(studioPacks.find((p) => p.id === id) || null);
+                        },
+                        className: 'w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
+                        children: [
+                          jsx('option', { value: '__new__', children: '✨ New persona pack (create in Builder)' }),
+                          ...(studioPacks || []).map((p) =>
+                            jsx('option', {
+                              key: p.id,
+                              value: p.id,
+                              children: `${p.avatar || '🎭'} ${p.name} · ${providerLabel(p.provider)} · ${characterStrengthPercent(p.character_strength)}%`
+                            })
+                          )
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'flex items-center justify-between pt-1 text-xs',
+                    children: [
+                      selectedPack
+                        ? jsxs('div', {
+                          className: 'flex items-center gap-1.5 text-muted-foreground text-[11px]',
+                          children: [
+                            jsx('span', { className: 'text-base', children: selectedPack.avatar || '🎭' }),
+                            jsx('span', { className: 'font-semibold text-foreground', children: selectedPack.name }),
+                            jsx('span', { children: `· ${providerLabel(selectedPack.provider)} (${selectedPack.voice_name || 'Bound Voice'})` })
+                          ]
+                        })
+                        : jsx('span', { className: 'text-[11px] text-muted-foreground', children: 'No saved pack selected (select one or create in Builder)' }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        onClick: () => setActiveTab('builder'),
+                        className: 'text-xs h-7 gap-1',
+                        children: [
+                          jsx('span', { children: '🛠️' }),
+                          jsx('span', { children: 'Edit in Builder →' })
+                        ]
+                      })
+                    ]
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-primary/30 rounded-lg space-y-2 bg-primary/5',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Character strength' }),
+                  jsxs('label', {
+                    className: 'text-xs font-medium flex justify-between',
+                    children: [
+                      'Character strength (LLM) — 0% = profile soul only, 100% = character replaces soul for this session',
+                      `${characterStrengthLabel(characterStrength)} (${characterStrength}%)`
+                    ]
+                  }),
+                  jsx('input', {
+                    type: 'range',
+                    min: '0',
+                    max: '100',
+                    step: '1',
+                    value: characterStrength,
+                    onChange: (e) => setCharacterStrength(e.target.value),
+                    className: 'w-full h-1 bg-border rounded-lg appearance-none cursor-pointer mt-1',
+                    'aria-label': 'Character strength'
+                  }),
+                  jsx('p', {
+                    className: 'text-[10px] text-muted-foreground',
+                    children: '0% = no style overlay (soul only). Soft 1–40 / Medium 41–70 / Heavy 71–99 blend character vs SOUL. 100% = character eclipses SOUL for this session. This is not TTS Temperature.'
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-primary/50 rounded-lg space-y-2 bg-primary/10',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Apply' }),
+                  jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Primary action: overlay this persona + voice on the focused profile’s current chat. Save pack and preview are secondary.' }),
+                  jsx(Button, {
+                    size: 'sm',
+                    onClick: handleApplyToChat,
+                    disabled: isApplying,
+                    className: 'w-full h-10 text-sm font-semibold bg-primary text-primary-foreground',
+                    children: isApplying ? 'Applying…' : 'Apply to this chat'
+                  }),
+                  jsxs('div', {
+                    className: 'flex flex-wrap gap-2',
+                    children: [
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        onClick: handleAudition,
+                        disabled: isAuditioning || !selectedVoice,
+                        className: 'text-xs h-8',
+                        children: isAuditioning ? 'Generating preview…' : 'Preview voice'
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        onClick: handleSavePersona,
+                        className: 'text-xs h-8',
+                        children: editingPackId ? 'Save pack' : 'Save as new pack'
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'ghost',
+                        onClick: handleResetStock,
+                        className: 'text-xs h-8 text-muted-foreground',
+                        children: 'Reset to stock Hermes'
+                      })
+                    ]
+                  }),
+                  (selectedPack || selectedVoiceRecord)
+                    ? jsx('p', {
+                      className: 'text-[10px] text-muted-foreground',
+                      children: `Will apply ${name || (selectedPack && selectedPack.name) || 'this pack'} · ${providerLabel(provider)}${selectedVoiceRecord ? ` (${selectedVoiceRecord.name})` : ''} at ${characterStrength}%`
+                    })
+                    : null
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-border/70 rounded-lg space-y-1 bg-muted/10',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Current applied state' }),
+                  jsx('p', { className: 'text-xs font-medium text-foreground', children: liveCopy.headline }),
+                  jsx('p', { className: 'text-[10px] text-muted-foreground', children: liveCopy.detail }),
+                  statusMessage && jsx('div', {
+                    className: 'text-xs px-2.5 py-1.5 rounded bg-muted/60 text-muted-foreground border border-border/50 mt-1',
+                    children: statusMessage
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 bg-muted/10 border border-border/50 rounded space-y-3',
+                children: [
+                  jsxs('div', {
+                    className: 'flex items-center justify-between',
+                    children: [
+                      jsxs('div', {
+                        children: [
+                          jsx('div', { className: 'text-xs font-bold text-foreground', children: '👥 Group-chat Voice & Auto-read' }),
+                          jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Multi-bot group chat voice support. Each bot speaks using its configured voice identity.' })
+                        ]
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: autoReadGroup ? 'default' : 'outline',
+                        onClick: toggleAutoReadGroup,
+                        className: `text-xs h-7 px-2.5 font-medium ${autoReadGroup ? 'bg-primary text-primary-foreground' : ''}`,
+                        title: autoReadGroup ? 'Auto-read group replies is enabled (Click to disable)' : 'Auto-read group replies is disabled (Click to enable)',
+                        children: autoReadGroup ? '🔊 Auto-read: ON' : '🔈 Auto-read: OFF'
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'flex items-center justify-between',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium text-foreground', children: 'Hermes bot / profile' }),
+                      botProfiles.length > 0 && selectedBotProfile && jsx('span', {
+                        className: 'text-[11px] text-muted-foreground',
+                        children: `Current TTS: ${(botProfiles.find(b => b.id === selectedBotProfile)?.voice) || 'none'}`
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'flex gap-2 items-center',
+                    children: [
+                      jsx('select', {
+                        value: selectedBotProfile,
+                        onChange: (e) => setSelectedBotProfile(e.target.value),
+                        className: 'flex-1 h-8 rounded border border-border bg-background px-2 text-xs text-foreground',
+                        children: botProfiles.length === 0
+                          ? jsx('option', { value: '', children: 'No profiles detected' })
+                          : botProfiles.map(b =>
+                              jsx('option', {
+                                key: b.id,
+                                value: b.id,
+                                children: `${b.title} (${b.id}) [TTS: ${b.provider || 'none'}]`
+                              })
+                            )
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        onClick: handleAssignVoiceToBot,
+                        disabled: isAssigning || !selectedVoice || !selectedBotProfile,
+                        className: 'text-xs h-8 px-3 shrink-0',
+                        children: isAssigning ? 'Assigning…' : 'Assign voice to bot'
+                      })
+                    ]
+                  })
+                ]
+              })
+            ]
+            : [
+              // ── Tab 2: Voice Builder & Creation ──
+              jsxs('div', {
+                className: 'p-3 border border-border/50 rounded-lg bg-card/40 space-y-3',
+                children: [
+                  jsxs('div', {
+                    className: 'flex items-center justify-between border-b border-border/40 pb-1.5',
+                    children: [
+                      jsx('div', { className: 'text-xs font-bold text-foreground', children: `🎙️ Clone a new voice — ${provider === 'fish_audio' ? 'Fish Audio (cloud)' : 'Voicebox (local GPU)'}` }),
+                      jsx('span', { className: 'text-[10px] text-muted-foreground', children: 'WAV, MP3, or M4A' })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Voice provider for cloning' }),
+                      jsxs('div', {
+                        className: 'flex gap-2 p-1 bg-muted/30 rounded border border-border/40',
+                        children: [
+                          jsx(Button, {
+                            size: 'sm',
+                            variant: provider === 'fish_audio' ? 'default' : 'ghost',
+                            className: 'flex-1 text-xs h-8',
+                            onClick: () => setProvider('fish_audio'),
+                            children: 'Fish Audio (cloud)'
+                          }),
+                          jsx(Button, {
+                            size: 'sm',
+                            variant: provider === 'voicebox' ? 'default' : 'ghost',
+                            className: 'flex-1 text-xs h-8',
+                            onClick: () => setProvider('voicebox'),
+                            children: 'Voicebox (local GPU)'
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'grid grid-cols-2 gap-2',
+                    children: [
+                      jsxs('div', {
+                        className: 'space-y-1',
+                        children: [
+                          jsx('label', { className: 'text-[11px] font-medium text-foreground', children: 'New cloned voice name' }),
+                          jsx(Input, {
+                            value: cloneName,
+                            onChange: (e) => setCloneName(e.target.value),
+                            placeholder: 'e.g. Chuck Voice',
+                            className: 'text-xs h-8'
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'space-y-1',
+                        children: [
+                          jsx('label', { className: 'text-[11px] font-medium text-foreground', children: 'Target engine / model' }),
+                          jsx('select', {
+                            value: selectedModel,
+                            onChange: (e) => setSelectedModel(e.target.value),
+                            className: 'w-full h-8 rounded-md border border-input bg-background px-2 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
+                            children: models.map(m =>
+                              jsx('option', { key: m.id, value: m.id, children: `${m.name}${m.recommended ? ' ★ (Recommended)' : ''}` })
+                            )
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-[11px] font-medium text-foreground', children: 'Reference audio sample' }),
+                      jsx('input', {
+                        type: 'file',
+                        accept: 'audio/*',
+                        onChange: (e) => setCloneFile(e.target.files[0]),
+                        className: 'w-full text-xs text-muted-foreground file:mr-2 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:font-semibold file:bg-muted file:text-foreground hover:file:opacity-90'
+                      })
+                    ]
+                  }),
+                  jsx(Button, {
+                    size: 'sm',
+                    variant: 'default',
+                    onClick: handleCloneUpload,
+                    disabled: isCloning || !cloneFile || !cloneName,
+                    className: 'text-xs h-8 w-full mt-1',
+                    children: isCloning ? `Cloning on ${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'}…` : `Upload & clone to ${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'}`
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-border/70 rounded-lg space-y-2 bg-muted/10',
+                children: [
+                  jsxs('div', {
+                    className: 'flex items-center justify-between',
+                    children: [
+                      jsx('div', { className: 'text-xs font-bold text-foreground', children: `Voice Library & Clones (${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'})` }),
+                      jsx('span', { className: 'text-[10px] text-muted-foreground font-normal', children: `${voices.filter(v => v.voice_type === 'cloned').length} clones available` })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'flex gap-2 items-center',
+                    children: [
+                      jsx('select', {
+                        value: selectedVoice,
+                        onChange: (e) => setSelectedVoice(e.target.value),
+                        className: 'flex-1 h-9 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm focus:outline-none focus:ring-1 focus:ring-ring font-medium',
+                        children: voices.map(v =>
+                          jsx('option', { key: v.id, value: v.id, children: `${v.voice_type === 'cloned' ? 'Clone' : 'Preset'} · ${v.name} · ${providerLabel(v.provider)}` })
+                        )
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        onClick: () => loadData(provider),
+                        className: 'h-9 text-xs',
+                        title: 'Refresh voice list from the selected provider',
+                        children: 'Refresh'
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: showManager ? 'default' : 'outline',
+                        onClick: () => setShowManager(!showManager),
+                        className: 'h-9 text-xs',
+                        title: 'Manage, delete, or re-sample voices',
+                        children: showManager ? 'Close manager' : 'Manage voices'
+                      })
+                    ]
+                  }),
+                  showManager && jsxs('div', {
+                    className: 'p-3 border border-border/80 rounded-lg bg-muted/20 space-y-2.5 mt-2',
+                    children: [
+                      jsxs('div', {
+                        className: 'flex items-center justify-between border-b border-border/40 pb-1.5',
+                        children: [
+                          jsx('span', { className: 'text-xs font-bold text-foreground', children: `Manage cloned voices on ${provider === 'fish_audio' ? 'Fish Audio' : 'Voicebox'}` }),
+                          jsx(Input, {
+                            value: filterQuery,
+                            onChange: (e) => setFilterQuery(e.target.value),
+                            placeholder: 'Filter by name…',
+                            className: 'h-7 w-44 text-[11px]'
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'max-h-52 overflow-y-auto space-y-1.5 pr-1',
+                        children: voices.filter(v => v.voice_type === 'cloned' && (!filterQuery || v.name.toLowerCase().includes(filterQuery.toLowerCase()))).length === 0
+                          ? jsx('div', { className: 'text-center py-3 text-xs text-muted-foreground', children: 'No cloned voices match filter.' })
+                          : voices
+                              .filter(v => v.voice_type === 'cloned' && (!filterQuery || v.name.toLowerCase().includes(filterQuery.toLowerCase())))
+                              .map(v =>
+                                jsxs('div', {
+                                  key: v.id,
+                                  className: 'flex items-center justify-between p-2 rounded bg-background border border-border/60 text-xs shadow-sm',
+                                  children: [
+                                    jsxs('div', {
+                                      className: 'flex flex-col overflow-hidden mr-2',
+                                      children: [
+                                        jsx('span', { className: 'font-semibold truncate text-foreground', children: v.name }),
+                                        jsx('span', { className: 'text-[10px] text-muted-foreground truncate font-mono', children: `ID: ${v.id.substring(0, 16)}...` })
+                                      ]
+                                    }),
+                                    jsxs('div', {
+                                      className: 'flex items-center gap-1.5 shrink-0',
+                                      children: [
+                                        jsx('label', {
+                                          className: 'cursor-pointer px-2 py-1 bg-muted hover:bg-muted/80 rounded text-[11px] font-medium border border-border/60 transition-colors',
+                                          title: 'Upload a newer reference sample for this voice',
+                                          children: [
+                                            'Re-sample',
+                                            jsx('input', {
+                                              type: 'file',
+                                              accept: 'audio/*',
+                                              className: 'hidden',
+                                              onChange: (e) => {
+                                                if (e.target.files && e.target.files[0]) {
+                                                  handleResampleVoice(v.id, v.name, e.target.files[0]);
+                                                }
+                                              }
+                                            })
+                                          ]
+                                        }),
+                                        jsx(Button, {
+                                          size: 'sm',
+                                          variant: 'destructive',
+                                          className: 'h-6 px-2 text-[11px]',
+                                          onClick: () => handleDeleteVoice(v.id, v.name),
+                                          disabled: isManagingVoice,
+                                          title: 'Delete this cloned voice',
+                                          children: 'Delete'
+                                        })
+                                      ]
+                                    })
+                                  ]
+                                })
+                              )
+                      })
+                    ]
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-border/60 rounded-lg space-y-3 bg-card/40',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: '🎭 Persona Pack Definition' }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Select Pack to Edit or Create New' }),
+                      jsx('select', {
+                        value: editingPackId || '__new__',
+                        onChange: (e) => {
+                          const id = e.target.value;
+                          if (!id || id === '__new__') applyPackToForm(null);
+                          else applyPackToForm(studioPacks.find((p) => p.id === id) || null);
+                        },
+                        className: 'w-full h-8 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
+                        children: [
+                          jsx('option', { value: '__new__', children: '✨ Create brand new persona pack' }),
+                          ...(studioPacks || []).map((p) =>
+                            jsx('option', {
+                              key: p.id,
+                              value: p.id,
+                              children: `Edit: ${p.avatar || '🎭'} ${p.name}`
+                            })
+                          )
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'grid grid-cols-4 gap-2',
+                    children: [
+                      jsxs('div', {
+                        className: 'col-span-1',
+                        children: [
+                          jsx('label', { className: 'text-xs font-medium', children: 'Avatar' }),
+                          jsx(Input, {
+                            value: avatar,
+                            onChange: (e) => setAvatar(e.target.value),
+                            className: 'text-xs h-8 text-center'
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'col-span-3',
+                        children: [
+                          jsx('label', { className: 'text-xs font-medium', children: 'Persona name' }),
+                          jsx(Input, {
+                            value: name,
+                            onChange: (e) => setName(e.target.value),
+                            placeholder: editingPackId ? 'Pack name' : 'e.g. Jarvis Butler, Storyteller',
+                            className: 'text-xs h-8'
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Speaking style / system prompt' }),
+                      jsx(Textarea, {
+                        value: systemPrompt,
+                        onChange: (e) => setSystemPrompt(e.target.value),
+                        placeholder: 'Define how this assistant speaks, vocabulary rules, mannerisms...',
+                        className: 'text-xs min-h-[75px]'
+                      })
+                    ]
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-border/60 rounded-lg space-y-3 bg-card/40',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: '🔊 Voice Tuning & Live Audition' }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Synthesis engine (saved with pack)' }),
+                      jsx('select', {
+                        value: selectedModel,
+                        onChange: (e) => setSelectedModel(e.target.value),
+                        className: 'w-full h-8 rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm font-medium focus:outline-none focus:ring-1 focus:ring-ring',
+                        children: models.map(m =>
+                          jsx('option', { key: m.id, value: m.id, children: `${m.name}${m.recommended ? ' ★ (Recommended)' : ''}` })
+                        )
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'grid grid-cols-2 gap-4',
+                    children: [
+                      jsxs('div', {
+                        children: [
+                          jsxs('label', { className: 'text-xs font-medium flex justify-between', children: ['Speed (TTS)', `${speed}x`] }),
+                          jsx('input', {
+                            type: 'range',
+                            min: '0.7',
+                            max: '1.5',
+                            step: '0.05',
+                            value: speed,
+                            onChange: (e) => setSpeed(e.target.value),
+                            className: 'w-full h-1 bg-border rounded-lg appearance-none cursor-pointer mt-1',
+                            'aria-label': 'TTS speed'
+                          })
+                        ]
+                      }),
+                      jsxs('div', {
+                        children: [
+                          jsxs('label', { className: 'text-xs font-medium flex justify-between', children: ['Temperature / Expressiveness (TTS only)', `${temperature}`] }),
+                          jsx('input', {
+                            type: 'range',
+                            min: '0.1',
+                            max: '1.0',
+                            step: '0.05',
+                            value: temperature,
+                            onChange: (e) => setTemperature(e.target.value),
+                            className: 'w-full h-1 bg-border rounded-lg appearance-none cursor-pointer mt-1',
+                            'aria-label': 'TTS temperature'
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'space-y-1',
+                    children: [
+                      jsx('label', { className: 'text-xs font-medium', children: 'Preview text' }),
+                      jsxs('div', {
+                        className: 'flex gap-2 items-center',
+                        children: [
+                          jsx(Input, {
+                            value: previewText,
+                            onChange: (e) => setPreviewText(e.target.value),
+                            placeholder: 'Text to speak…',
+                            className: 'text-xs h-8 flex-1'
+                          }),
+                          jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
+                            onClick: handleAudition,
+                            disabled: isAuditioning || !selectedVoice,
+                            className: 'text-xs h-8 shrink-0',
+                            children: isAuditioning ? 'Generating…' : '🔊 Preview voice'
+                          })
+                        ]
+                      })
+                    ]
+                  })
+                ]
+              }),
+
+              jsxs('div', {
+                className: 'p-3 border border-primary/40 rounded-lg bg-primary/5 space-y-2',
+                children: [
+                  jsx('div', { className: 'text-xs font-bold text-foreground', children: 'Save & Proceed' }),
+                  jsx('p', { className: 'text-[10px] text-muted-foreground', children: 'Save your pack changes to disk. It will be immediately available in the Apply tab and titlebar.' }),
+                  jsxs('div', {
+                    className: 'flex gap-2 items-center',
+                    children: [
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'default',
+                        onClick: handleSavePersona,
+                        className: 'flex-1 text-xs h-9 font-semibold',
+                        children: editingPackId ? '💾 Save Pack Changes' : '💾 Save as New Pack'
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        onClick: () => setActiveTab('apply'),
+                        className: 'text-xs h-9',
+                        children: '🎯 Go to Apply →'
+                      })
+                    ]
+                  }),
+                  statusMessage && jsx('div', {
+                    className: 'text-xs px-2.5 py-1.5 rounded bg-muted/60 text-muted-foreground border border-border/50 mt-1',
+                    children: statusMessage
+                  })
+                ]
+              })
+            ]
         }),
 
         jsxs(DialogFooter, {
