@@ -1,0 +1,23 @@
+# Standard .agentignore Specification (v2.1.0-PRODUCTION)
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.git/
+.svn/
+dist/
+build/
+*.tmp
+*.part
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+03_Archive/
+*.zip
+*.tar.gz
+*.iso
+.agent_lock
+00_Context/.agent_lock
